@@ -39,8 +39,8 @@ use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
     ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
     Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    PlatformWindow, PowerMode, Result, RunnableVariant, SystemTextSize, Task, ThermalState,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -69,6 +69,7 @@ pub(crate) struct PlatformHandlers {
     pub(crate) will_open_app_menu: Option<Box<dyn FnMut()>>,
     pub(crate) validate_app_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     pub(crate) keyboard_layout_change: Option<Box<dyn FnMut()>>,
+    pub(crate) system_text_size_change: Option<Box<dyn FnMut()>>,
     pub(crate) system_sleep: Option<Box<dyn FnMut()>>,
     pub(crate) system_wake: Option<Box<dyn FnMut()>>,
     pub(crate) power_mode_change: Option<Box<dyn FnMut()>>,
@@ -94,6 +95,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) appearance: WindowAppearance,
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
+    pub(crate) system_text_size: SystemTextSize,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
     pub(crate) menus: Vec<OwnedMenu>,
@@ -113,6 +115,28 @@ pub(crate) struct LinuxCommon {
     /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
     /// they would not wake the event loop.
     pub(crate) after_runnable: Option<Rc<dyn Fn()>>,
+}
+
+/// Take over the desktop's text size and tell the app, with nothing borrowed
+/// while it runs.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn update_system_text_size(common: &RefCell<LinuxCommon>, size: SystemTextSize) {
+    let callback = {
+        let mut common = common.borrow_mut();
+        if common.system_text_size == size {
+            return;
+        }
+        common.system_text_size = size;
+        common.callbacks.system_text_size_change.take()
+    };
+    if let Some(mut callback) = callback {
+        callback();
+        let mut common = common.borrow_mut();
+        // The callback may have replaced itself.
+        if common.callbacks.system_text_size_change.is_none() {
+            common.callbacks.system_text_size_change = Some(callback);
+        }
+    }
 }
 
 impl LinuxCommon {
@@ -144,6 +168,7 @@ impl LinuxCommon {
             appearance: WindowAppearance::Light,
             auto_hide_scrollbars: false,
             button_layout: WindowButtonLayout::linux_default(),
+            system_text_size: SystemTextSize::default(),
             callbacks,
             signal,
             menus: Vec::new(),
@@ -592,6 +617,14 @@ impl Platform for LinuxPlatform {
 
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
         Rc::new(gpui::DummyKeyboardMapper)
+    }
+
+    fn system_text_size(&self) -> SystemTextSize {
+        self.with_common(|common| common.system_text_size)
+    }
+
+    fn on_system_text_size_change(&self, callback: Box<dyn FnMut()>) {
+        self.with_common(|common| common.callbacks.system_text_size_change = Some(callback));
     }
 
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {

@@ -8,7 +8,7 @@ use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use futures::future::BoxFuture;
 use smol::stream::StreamExt;
 
-use gpui::{BackgroundExecutor, Task, WindowAppearance};
+use gpui::{BackgroundExecutor, SystemTextSize, Task, WindowAppearance};
 
 pub enum Event {
     WindowAppearance(WindowAppearance),
@@ -17,6 +17,8 @@ pub enum Event {
     #[cfg_attr(feature = "x11", allow(dead_code))]
     CursorSize(u32),
     ButtonLayout(String),
+    /// The interface font's size and the "Large Text" factor.
+    TextSize(SystemTextSize),
 }
 
 /// Forwards desktop settings from the portal to the event loop.
@@ -45,6 +47,11 @@ impl XDPEventSource {
 
 async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
     let settings = Settings::new().await?;
+
+    // First, as the first frame is laid out by it. Both parts in one event,
+    // so the app does not lay itself out twice.
+    let mut text_size = read_text_size(&settings).await;
+    sender.send(Event::TextSize(text_size))?;
 
     if let Ok(initial_appearance) = settings.color_scheme().await {
         sender.send(Event::WindowAppearance(
@@ -116,6 +123,36 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         }));
     }
 
+    // Subscribed before the size is read again below, so a change in between
+    // is not missed.
+    let font_changed = settings
+        .receive_setting_changed_with_args::<String>("org.gnome.desktop.interface", "font-name")
+        .await;
+    let scale_changed = settings
+        .receive_setting_changed_with_args::<f64>(
+            "org.gnome.desktop.interface",
+            "text-scaling-factor",
+        )
+        .await;
+    if let (Ok(font_changed), Ok(scale_changed)) = (font_changed, scale_changed) {
+        let sender = sender.clone();
+        let settings = &settings;
+        listeners.push(Box::pin(async move {
+            let mut changed =
+                futures::stream::select(font_changed.map(|_| ()), scale_changed.map(|_| ()));
+            loop {
+                let current = read_text_size(settings).await;
+                if current != text_size {
+                    text_size = current;
+                    sender.send(Event::TextSize(current))?;
+                }
+                if changed.next().await.is_none() {
+                    return anyhow::Ok(());
+                }
+            }
+        }));
+    }
+
     let mut appearance_changed = settings.receive_color_scheme_changed().await?;
     listeners.push(Box::pin(async move {
         while let Some(scheme) = appearance_changed.next().await {
@@ -130,6 +167,27 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         result?;
     }
     Ok(())
+}
+
+/// The desktop's text size. GNOME's keys; a desktop whose portal does not
+/// have them leaves the defaults.
+async fn read_text_size(settings: &Settings) -> SystemTextSize {
+    let font = settings
+        .read::<String>("org.gnome.desktop.interface", "font-name")
+        .await;
+    let scale = settings
+        .read::<f64>("org.gnome.desktop.interface", "text-scaling-factor")
+        .await;
+    SystemTextSize {
+        font_size: font
+            .ok()
+            .and_then(|font| SystemTextSize::parse_pango_size(&font)),
+        scale: scale
+            .ok()
+            .map(|scale| scale as f32)
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0),
+    }
 }
 
 impl EventSource for XDPEventSource {

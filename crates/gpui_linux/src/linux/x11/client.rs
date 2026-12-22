@@ -52,7 +52,7 @@ use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
-    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
+    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES, update_system_text_size},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
@@ -612,6 +612,10 @@ impl X11Client {
                             for window in client.0.borrow_mut().windows.values_mut() {
                                 window.window.set_appearance(appearance);
                             }
+                        }
+                        XDPEvent::TextSize(size) => {
+                            let common = client.0.borrow().common.clone();
+                            update_system_text_size(&common, size);
                         }
                         XDPEvent::ButtonLayout(layout_str) => {
                             let layout = WindowButtonLayout::parse(&layout_str)

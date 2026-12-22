@@ -645,6 +645,50 @@ pub trait Platform: 'static {
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper>;
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>);
+
+    /// Fork: the text size the user chose for the desktop. The default knows
+    /// nothing of it.
+    fn system_text_size(&self) -> SystemTextSize {
+        SystemTextSize::default()
+    }
+    /// Fork: registers the callback invoked when [`Self::system_text_size`]
+    /// changed.
+    fn on_system_text_size_change(&self, _callback: Box<dyn FnMut()>) {}
+}
+
+/// Fork: the text size the user chose for the desktop
+/// ([`crate::App::system_text_size`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemTextSize {
+    /// The interface font's size in logical pixels, before `scale`; `None`
+    /// where the platform does not say.
+    pub font_size: Option<Pixels>,
+    /// The factor for larger text (GNOME's "Large Text"); 1 without one.
+    pub scale: f32,
+}
+
+impl Default for SystemTextSize {
+    fn default() -> Self {
+        Self {
+            font_size: None,
+            scale: 1.0,
+        }
+    }
+}
+
+impl SystemTextSize {
+    /// The size in logical pixels a Pango font description ends in: `"Cantarell
+    /// Bold 10.5"` is in points at 96 dpi, `"Sans 14px"` in pixels. `None`
+    /// without a size.
+    pub fn parse_pango_size(description: &str) -> Option<Pixels> {
+        let size = description.split_whitespace().next_back()?;
+        let (number, pixels_per_unit) = match size.strip_suffix("px") {
+            Some(number) => (number, 1.0),
+            None => (size, 96.0 / 72.0),
+        };
+        let number: f32 = number.parse().ok()?;
+        (number.is_finite() && number > 0.0).then(|| px(number * pixels_per_unit))
+    }
 }
 
 /// A handle to a platform's display, e.g. a monitor or laptop screen.
@@ -3949,6 +3993,24 @@ mod tests {
         );
         for unknown in [0.0, -60.0, f64::NAN, f64::INFINITY] {
             assert_eq!(refresh_interval_from_hz(unknown), None);
+        }
+    }
+
+    #[test]
+    fn test_system_text_size_parse_pango_size() {
+        let parse = SystemTextSize::parse_pango_size;
+        assert_eq!(parse("Adwaita Sans 12"), Some(px(16.)));
+        assert_eq!(parse("Cantarell Bold 10.5"), Some(px(14.)));
+        assert_eq!(parse("Sans 14px"), Some(px(14.)));
+        for without in [
+            "",
+            "Adwaita Sans",
+            "Sans 0",
+            "Sans -3",
+            "Sans inf",
+            "Sans NaN",
+        ] {
+            assert_eq!(parse(without), None, "{without:?}");
         }
     }
 

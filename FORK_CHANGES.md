@@ -291,6 +291,12 @@ the binding swallowed the wildcard.
 |---|---|
 | `6efe33cb` | **`App::on_should_quit(handler)`**, answered by `applicationShouldTerminate:`. macOS ends an app on its own on the Dock's Quit, at logout and at shutdown; upstream does not implement the delegate method, so AppKit's default `NSTerminateNow` applied and an app could not refuse. `Platform::on_should_quit` (default: ignore — Windows/Linux have no such question) registers the callback; `gpui_macos` returns `NSTerminateCancel` when it says no. One handler returning `false` keeps the app running. `App::quit` sets `quit_requested` first: on macOS it ends in the same `terminate:`, and the quit the app asked for itself must not be refused. A borrowed `AppCell` when AppKit asks lets the quit through, as before. Test: `app::test::should_quit_asks_the_handlers_until_the_app_quits`. Elane refuses while file operations run and asks as on Cmd+Q (`MainWindow::allow_platform_quit`). |
 
+## 8a⁰. The desktop's text size (Linux)
+
+| Commit | Change |
+|---|---|
+| (2026-12-22) | **`App::system_text_size()` and `App::on_system_text_size_change(handler)`**: the interface font's size in logical pixels and the factor for larger text (`SystemTextSize`). `gpui_linux` reads GNOME's `font-name` and `text-scaling-factor` through the settings portal and follows changes, on Wayland and X11 (`xdg_desktop_portal.rs`, `update_system_text_size`). The portal is asked asynchronously: the first answer comes as a change. Windows (Settings → Accessibility → Text size) and macOS are **not** read; they report the default (what is missing: Elane's `docs/superpowers/plans/2026-10-23-ui-density-and-sizing.md` §6). Test: `test_system_text_size_parse_pango_size`. Elane sizes its interface by it (`src/ui/scale.rs`). |
+
 ## 8a'. Path prompt: start folder and message (macOS)
 
 | Commit | Change |
