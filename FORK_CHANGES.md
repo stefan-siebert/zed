@@ -291,6 +291,12 @@ the binding swallowed the wildcard.
 |---|---|
 | `6efe33cb` | **`App::on_should_quit(handler)`**, answered by `applicationShouldTerminate:`. macOS ends an app on its own on the Dock's Quit, at logout and at shutdown; upstream does not implement the delegate method, so AppKit's default `NSTerminateNow` applied and an app could not refuse. `Platform::on_should_quit` (default: ignore — Windows/Linux have no such question) registers the callback; `gpui_macos` returns `NSTerminateCancel` when it says no. One handler returning `false` keeps the app running. `App::quit` sets `quit_requested` first: on macOS it ends in the same `terminate:`, and the quit the app asked for itself must not be refused. A borrowed `AppCell` when AppKit asks lets the quit through, as before. Test: `app::test::should_quit_asks_the_handlers_until_the_app_quits`. Elane refuses while file operations run and asks as on Cmd+Q (`MainWindow::allow_platform_quit`). |
 
+## 8a*. A Dock click is told with windows open too (macOS)
+
+| Commit | Change |
+|---|---|
+| (2026-12-27) | `applicationShouldHandleReopen:` calls `on_reopen` whether or not a window is visible (`gpui_macos/src/platform.rs`); upstream only without one. Elane started for a preview link shows the previewer alone, and the Dock icon has to bring the main window then. An app that wants the old rule asks `cx.windows()`. |
+
 ## 8a⁰. The desktop's text size (Linux)
 
 | Commit | Change |
