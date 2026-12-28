@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use collections::FxHashMap;
@@ -19,7 +19,7 @@ use windows::Win32::{
 use windows::core::{Owned, PCWSTR};
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, FileOperation, Image,
+    ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString, ExternalPaths, FileOperation, Image,
     ImageFormat, hash,
 };
 
@@ -78,8 +78,12 @@ fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
 }
 
 pub(crate) fn write_to_clipboard(item: ClipboardItem) {
-    let Some(_clip) = ClipboardGuard::open() else {
-        return;
+    let _clip = match ClipboardGuard::open() {
+        Ok(clip) => clip,
+        Err(e) => {
+            log::error!("Failed to open clipboard: {e}");
+            return;
+        }
     };
 
     let result: Result<()> = (|| {
@@ -101,7 +105,14 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
 }
 
 pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
-    let _clip = ClipboardGuard::open()?;
+    try_read_from_clipboard().unwrap_or_else(|e| {
+        log::error!("Failed to read clipboard: {e}");
+        None
+    })
+}
+
+pub(crate) fn try_read_from_clipboard() -> Result<Option<ClipboardItem>, ClipboardReadError> {
+    let _clip = ClipboardGuard::open().map_err(|e| ClipboardReadError::Denied(e.to_string()))?;
 
     let mut entries = Vec::new();
     let mut have_text = false;
@@ -137,9 +148,9 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
 
     if entries.is_empty() {
         log_unsupported_clipboard_formats();
-        return None;
+        return Ok(None);
     }
-    Some(ClipboardItem { entries })
+    Ok(Some(ClipboardItem { entries }))
 }
 
 pub(crate) fn with_file_names<F>(hdrop: HDROP, mut f: F)
@@ -410,14 +421,19 @@ fn gpui_to_image_format(value: ImageFormat) -> Option<image::ImageFormat> {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => Some(Self),
-            Err(e) => {
-                log::error!("Failed to open clipboard: {e}");
-                None
+    /// One program at a time has the clipboard open, and a clipboard history
+    /// or a remote desktop does for a moment after every change. That moment
+    /// is waited for, on the calling (UI) thread, so not for longer.
+    fn open() -> windows::core::Result<Self> {
+        const ATTEMPTS: usize = 10;
+        const PAUSE: Duration = Duration::from_millis(5);
+        for _ in 1..ATTEMPTS {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                return Ok(Self);
             }
+            std::thread::sleep(PAUSE);
         }
+        unsafe { OpenClipboard(None) }.map(|()| Self)
     }
 }
 

@@ -601,6 +601,12 @@ pub trait Platform: 'static {
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
 
+    /// [`Platform::read_from_clipboard`], telling a clipboard that could not
+    /// be read (`Err`) from one that holds nothing (`Ok(None)`).
+    fn try_read_from_clipboard(&self) -> Result<Option<ClipboardItem>, ClipboardReadError> {
+        Ok(self.read_from_clipboard())
+    }
+
     /// Reads the clipboard, resolving once its contents are available.
     ///
     /// Most platforms read synchronously and return a ready task. Platforms
@@ -609,7 +615,7 @@ pub trait Platform: 'static {
     /// platforms [`Platform::read_from_clipboard`] cannot return the clipboard
     /// contents, so callers that can await should prefer this method.
     fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
-        Task::ready(Ok(self.read_from_clipboard()))
+        Task::ready(self.try_read_from_clipboard())
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3245,7 +3251,8 @@ pub struct ClipboardItem {
     pub entries: Vec<ClipboardEntry>,
 }
 
-/// An error produced by [`Platform::read_from_clipboard_async`].
+/// An error produced by [`Platform::read_from_clipboard_async`] and
+/// [`Platform::try_read_from_clipboard`].
 ///
 /// Callers surface these failures to users, so the variants distinguish
 /// conditions that call for different user-facing guidance.

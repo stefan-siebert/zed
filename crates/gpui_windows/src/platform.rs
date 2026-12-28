@@ -1042,6 +1042,10 @@ impl Platform for WindowsPlatform {
         read_from_clipboard()
     }
 
+    fn try_read_from_clipboard(&self) -> Result<Option<ClipboardItem>, ClipboardReadError> {
+        try_read_from_clipboard()
+    }
+
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         // CredWriteW rejects larger blobs with the opaque RPC error
         // 0x800706F7 "The stub received bad data", so fail with a clear
@@ -1927,8 +1931,8 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
-    use crate::{read_from_clipboard, write_to_clipboard};
-    use gpui::ClipboardItem;
+    use crate::{read_from_clipboard, try_read_from_clipboard, write_to_clipboard};
+    use gpui::{ClipboardItem, ClipboardReadError};
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
@@ -2006,8 +2010,72 @@ mod tests {
         );
     }
 
+    /// The tests here share the user's one clipboard.
+    static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Run `test` while another window has the clipboard open, for `held`.
+    fn while_clipboard_is_open<R>(held: std::time::Duration, test: impl FnOnce() -> R) -> R {
+        use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        let (opened, is_open) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || unsafe {
+                let window = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    None,
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                while OpenClipboard(Some(window)).is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                opened.send(()).unwrap();
+                std::thread::sleep(held);
+                CloseClipboard().unwrap();
+                DestroyWindow(window).unwrap();
+            });
+            is_open.recv().unwrap();
+            test()
+        })
+    }
+
+    #[test]
+    fn a_clipboard_another_program_has_open_for_a_moment_is_read() {
+        let _clipboard = CLIPBOARD.lock().unwrap_or_else(|error| error.into_inner());
+        let item = ClipboardItem::new_string("held for a moment".to_string());
+        write_to_clipboard(item.clone());
+        let read = while_clipboard_is_open(std::time::Duration::from_millis(15), || {
+            read_from_clipboard()
+        });
+        assert_eq!(read, Some(item));
+    }
+
+    #[test]
+    fn a_clipboard_that_stays_open_elsewhere_is_not_an_empty_one() {
+        let _clipboard = CLIPBOARD.lock().unwrap_or_else(|error| error.into_inner());
+        let read = while_clipboard_is_open(std::time::Duration::from_millis(600), || {
+            try_read_from_clipboard()
+        });
+        assert!(
+            matches!(read, Err(ClipboardReadError::Denied(_))),
+            "{read:?}"
+        );
+    }
+
     #[test]
     fn test_clipboard() {
+        let _clipboard = CLIPBOARD.lock().unwrap_or_else(|error| error.into_inner());
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
         write_to_clipboard(item.clone());
         assert_eq!(read_from_clipboard(), Some(item));

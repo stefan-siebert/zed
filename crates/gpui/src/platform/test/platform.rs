@@ -38,6 +38,7 @@ pub(crate) struct TestPlatform {
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
+    pub(crate) clipboard_unreadable: Cell<bool>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
     #[cfg(target_os = "macos")]
@@ -253,6 +254,7 @@ impl TestPlatform {
             active_window: Default::default(),
             expect_restart: Default::default(),
             current_clipboard_item: Mutex::new(None),
+            clipboard_unreadable: Cell::new(false),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             current_primary_item: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -793,7 +795,14 @@ impl Platform for TestPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.current_clipboard_item.lock().clone()
+        self.try_read_from_clipboard().ok().flatten()
+    }
+
+    fn try_read_from_clipboard(&self) -> Result<Option<ClipboardItem>, crate::ClipboardReadError> {
+        if self.clipboard_unreadable.get() {
+            return Err(crate::ClipboardReadError::Denied("simulated".into()));
+        }
+        Ok(self.current_clipboard_item.lock().clone())
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {

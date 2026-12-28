@@ -222,6 +222,7 @@ whose `SetData` keeps what the Shell's drag-image manager stores, and
 |---|---|
 | `992c6958` | Write `ExternalPaths` as native file references on all platforms (macOS/Windows/Wayland/X11) |
 | `c9191be9d5` | `ClipboardEntry::FileOperation` (`Copy`/`Move`): a file manager's cut or copy beside `ExternalPaths`. Windows writes and reads it as "Preferred DropEffect"; macOS writes the files and leaves it out (the Finder cannot cut). Linux (`x-special/gnome-copied-files`) not yet. The one exhaustive match outside the platform crates, `agent_ui`'s `message_editor`, ignores it. |
+| (2026-12-28) | `App::try_read_from_clipboard`: a clipboard that could not be read (`Err`) is not one that holds nothing (`Ok(None)`). Windows only: another program has it open. `OpenClipboard` is tried ten times, 5 ms apart, for reading and writing. A failed write is still only logged. Tests: `TestAppContext::set_clipboard_unreadable`. |
 
 ## 6. Windows keyboard handling
 

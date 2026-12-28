@@ -1930,6 +1930,13 @@ impl App {
         self.platform.read_from_clipboard()
     }
 
+    /// Reads data from the platform clipboard, telling a clipboard that could
+    /// not be read (on Windows: another program has it open) from one that
+    /// holds nothing.
+    pub fn try_read_from_clipboard(&self) -> Result<Option<ClipboardItem>, ClipboardReadError> {
+        self.platform.try_read_from_clipboard()
+    }
+
     /// Reads data from the platform clipboard, resolving once the contents
     /// are available.
     ///

@@ -393,6 +393,12 @@ impl TestAppContext {
         self.test_platform.read_from_clipboard()
     }
 
+    /// Simulates a clipboard another program has open: until this is taken
+    /// back, reading it fails.
+    pub fn set_clipboard_unreadable(&self, unreadable: bool) {
+        self.test_platform.clipboard_unreadable.set(unreadable);
+    }
+
     /// Simulates choosing a File in the platform's "Open" dialog.
     pub fn simulate_new_path_selection(
         &self,
