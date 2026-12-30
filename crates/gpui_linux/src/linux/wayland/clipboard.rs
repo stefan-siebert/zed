@@ -10,13 +10,14 @@ use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
+use crate::linux::file_clipboard;
 use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
-pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+pub(crate) const FILE_LIST_MIME_TYPE: &str = file_clipboard::URI_LIST;
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
@@ -33,6 +34,9 @@ pub(crate) struct Clipboard {
     // External clipboard
     cached_read: Option<ClipboardItem>,
     current_offer: Option<DataOffer<WlDataOffer>>,
+    /// Our selection is set and the compositor has not announced it yet:
+    /// until then `current_offer` is what it replaces.
+    own_offer_pending: bool,
     cached_primary_read: Option<ClipboardItem>,
     current_primary_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
 }
@@ -117,6 +121,26 @@ impl<T: ReceiveData> DataOffer<T> {
         Some(ClipboardItem::new_string(result))
     }
 
+    /// The files a file manager copied or cut.
+    fn read_files(&self, connection: &Connection) -> Option<ClipboardItem> {
+        if self.has_mime_type(file_clipboard::GNOME_COPIED_FILES)
+            && let Some(item) = self
+                .read_bytes(connection, file_clipboard::GNOME_COPIED_FILES)
+                .and_then(|bytes| file_clipboard::parse_copied_files(&bytes))
+        {
+            return Some(item);
+        }
+        if !self.has_mime_type(file_clipboard::URI_LIST) {
+            return None;
+        }
+        let list = self.read_bytes(connection, file_clipboard::URI_LIST)?;
+        let cut = self.has_mime_type(file_clipboard::KDE_CUT_SELECTION)
+            && self
+                .read_bytes(connection, file_clipboard::KDE_CUT_SELECTION)
+                .is_some_and(|bytes| file_clipboard::is_kde_cut(&bytes));
+        file_clipboard::parse_uri_list(&list, cut)
+    }
+
     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
         for format in ImageFormat::iter() {
             let mime_type = format.mime_type();
@@ -147,6 +171,7 @@ impl Clipboard {
 
             cached_read: None,
             current_offer: None,
+            own_offer_pending: false,
             cached_primary_read: None,
             current_primary_offer: None,
         }
@@ -156,12 +181,18 @@ impl Clipboard {
         self.contents = Some(item);
     }
 
+    /// What [`Self::set`] put here was made the selection.
+    pub fn selection_requested(&mut self) {
+        self.own_offer_pending = true;
+    }
+
     pub fn set_primary(&mut self, item: ClipboardItem) {
         self.primary_contents = Some(item);
     }
 
     pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
         self.cached_read = None;
+        self.own_offer_pending = false;
         self.current_offer = data_offer;
     }
 
@@ -195,19 +226,20 @@ impl Clipboard {
     }
 
     fn item_as_bytes(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>> {
-        if mime_type == FILE_LIST_MIME_TYPE {
-            // Serve file URIs from ExternalPaths entries
-            for entry in item.entries() {
-                if let ClipboardEntry::ExternalPaths(paths) = entry {
-                    return Some(paths_to_uri_list(&paths.0));
-                }
-            }
+        if let Some((_, bytes)) = file_clipboard::formats_of(item)
+            .into_iter()
+            .find(|(format, _)| *format == mime_type)
+        {
+            return Some(bytes);
         }
         // Fall back to text
         item.text().map(|t| t.as_bytes().to_owned())
     }
 
     pub fn read(&mut self) -> Option<ClipboardItem> {
+        if self.own_offer_pending {
+            return self.contents.clone();
+        }
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
@@ -217,8 +249,10 @@ impl Clipboard {
             return self.contents.clone();
         }
 
+        // Files first: a file manager offers their names as text as well.
         let item = offer
-            .read_text(&self.connection)
+            .read_files(&self.connection)
+            .or_else(|| offer.read_text(&self.connection))
             .or_else(|| offer.read_image(&self.connection))?;
 
         self.cached_read = Some(item.clone());
@@ -243,11 +277,14 @@ impl Clipboard {
         Some(item)
     }
 
-    /// Whether the current clipboard contents include file paths.
-    pub fn has_external_paths(&self) -> bool {
+    /// The formats the files in the current contents are offered in.
+    pub fn file_mime_types(&self) -> impl Iterator<Item = &'static str> {
         self.contents
             .as_ref()
-            .is_some_and(|item| item.entries().iter().any(|e| matches!(e, ClipboardEntry::ExternalPaths(_))))
+            .map(file_clipboard::formats_of)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(format, _)| format)
     }
 
     /// Write raw bytes to a file descriptor asynchronously via the calloop event loop.
@@ -281,35 +318,4 @@ impl Clipboard {
             )
             .unwrap();
     }
-}
-
-/// Convert a list of paths to `text/uri-list` format (`file:///path\r\n` per entry).
-pub(crate) fn paths_to_uri_list(paths: &[std::path::PathBuf]) -> Vec<u8> {
-    let mut result = String::new();
-    for path in paths {
-        // Percent-encode the path for URI safety (spaces, special chars)
-        let absolute = if path.is_absolute() {
-            path.to_string_lossy().into_owned()
-        } else {
-            std::path::Path::new("/")
-                .join(path)
-                .to_string_lossy()
-                .into_owned()
-        };
-        result.push_str("file://");
-        for byte in absolute.bytes() {
-            match byte {
-                // RFC 3986 unreserved characters + path separators
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
-                | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                    result.push(byte as char);
-                }
-                _ => {
-                    result.push_str(&format!("%{:02X}", byte));
-                }
-            }
-        }
-        result.push_str("\r\n");
-    }
-    result.into_bytes()
 }

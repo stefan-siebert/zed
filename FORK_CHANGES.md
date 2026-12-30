@@ -221,8 +221,9 @@ whose `SetData` keeps what the Shell's drag-image manager stores, and
 | Commit | Change |
 |---|---|
 | `992c6958` | Write `ExternalPaths` as native file references on all platforms (macOS/Windows/Wayland/X11) |
-| `c9191be9d5` | `ClipboardEntry::FileOperation` (`Copy`/`Move`): a file manager's cut or copy beside `ExternalPaths`. Windows writes and reads it as "Preferred DropEffect"; macOS writes the files and leaves it out (the Finder cannot cut). Linux (`x-special/gnome-copied-files`) not yet. The one exhaustive match outside the platform crates, `agent_ui`'s `message_editor`, ignores it. |
+| `c9191be9d5` | `ClipboardEntry::FileOperation` (`Copy`/`Move`): a file manager's cut or copy beside `ExternalPaths`. Windows writes and reads it as "Preferred DropEffect"; macOS writes the files and leaves it out (the Finder cannot cut). Linux: next row. The one exhaustive match outside the platform crates, `agent_ui`'s `message_editor`, ignores it. |
 | (2026-12-28) | `App::try_read_from_clipboard`: a clipboard that could not be read (`Err`) is not one that holds nothing (`Ok(None)`). Windows only: another program has it open. `OpenClipboard` is tried ten times, 5 ms apart, for reading and writing. A failed write is still only logged. Tests: `TestAppContext::set_clipboard_unreadable`. |
+| (2026-12-29) | Linux, Wayland and X11: files another program copied or cut are read as `ExternalPaths` + `FileOperation`, and ours are offered the same way. `gpui_linux/src/linux/file_clipboard.rs` owns the formats: `text/uri-list` + `application/x-kde-cutselection` (Dolphin) and `x-special/gnome-copied-files` (Nautilus). Files are asked for before text, as every file manager offers both. Paths are encoded byte for byte, so a name that is not UTF-8 survives. Wayland: until the compositor has reported our own new offer, `read()` answers from what we put there, not from the offer before it; an item without entries unsets the selection. Tests: `file_clipboard::tests` for the formats; Wayland against another program in Elane's `cargo xtask ui-test --gui --filter system`. X11 is driven by no test. |
 
 ## 6. Windows keyboard handling
 

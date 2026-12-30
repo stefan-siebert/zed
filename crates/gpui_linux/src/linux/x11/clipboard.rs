@@ -47,6 +47,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+use crate::linux::file_clipboard;
 use gpui::{ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
 
@@ -78,7 +79,9 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        URI_LIST: b"text/uri-list",
+        URI_LIST: file_clipboard::URI_LIST.as_bytes(),
+        GNOME_COPIED_FILES: file_clipboard::GNOME_COPIED_FILES.as_bytes(),
+        KDE_CUT_SELECTION: file_clipboard::KDE_CUT_SELECTION.as_bytes(),
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
@@ -1023,18 +1026,48 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
-    pub(crate) fn set_paths(
+    /// Offer the files in `item`, in every format [`file_clipboard`] knows.
+    pub(crate) fn set_files(
         &self,
-        paths: &[std::path::PathBuf],
+        item: &ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let uri_list = super::super::wayland::clipboard::paths_to_uri_list(paths);
-        let data = vec![ClipboardData {
-            bytes: uri_list,
-            format: self.inner.atoms.URI_LIST,
-        }];
+        let atoms = &self.inner.atoms;
+        let data = file_clipboard::formats_of(item)
+            .into_iter()
+            .filter_map(|(name, bytes)| {
+                let format = match name {
+                    file_clipboard::GNOME_COPIED_FILES => atoms.GNOME_COPIED_FILES,
+                    file_clipboard::URI_LIST => atoms.URI_LIST,
+                    file_clipboard::KDE_CUT_SELECTION => atoms.KDE_CUT_SELECTION,
+                    _ => return None,
+                };
+                Some(ClipboardData { bytes, format })
+            })
+            .collect();
         self.inner.write(data, selection, wait)
+    }
+
+    /// The files a file manager copied or cut, from what `read` answered;
+    /// `None` when that is no file format, or names no local file.
+    fn files_from(
+        &self,
+        result: &ClipboardData,
+        selection: ClipboardKind,
+    ) -> Option<ClipboardItem> {
+        let atoms = &self.inner.atoms;
+        if result.format == atoms.GNOME_COPIED_FILES {
+            return file_clipboard::parse_copied_files(&result.bytes);
+        }
+        if result.format != atoms.URI_LIST {
+            return None;
+        }
+        let cut = self
+            .inner
+            .read(&[atoms.KDE_CUT_SELECTION], selection)
+            .is_ok_and(|marker| file_clipboard::is_kde_cut(&marker.bytes));
+        file_clipboard::parse_uri_list(&result.bytes, cut)
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
@@ -1057,7 +1090,20 @@ impl Clipboard {
         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
         format_atoms.extend_from_slice(text_format_atoms);
 
-        let result = self.inner.read(&format_atoms, selection)?;
+        // Files before both: a file manager offers their names as text as
+        // well. A list without a local file (a browser's link) is passed over.
+        let file_formats = [
+            self.inner.atoms.GNOME_COPIED_FILES,
+            self.inner.atoms.URI_LIST,
+        ];
+        let with_files: Vec<Atom> = file_formats.iter().chain(&format_atoms).copied().collect();
+        let mut result = self.inner.read(&with_files, selection)?;
+        if file_formats.contains(&result.format) {
+            if let Some(item) = self.files_from(&result, selection) {
+                return Ok(item);
+            }
+            result = self.inner.read(&format_atoms, selection)?;
+        }
 
         log::trace!(
             "read clipboard as format {:?}",

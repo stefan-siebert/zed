@@ -1852,20 +1852,15 @@ impl X11Client {
             .any(|e| matches!(e, gpui::ClipboardEntry::ExternalPaths(_)));
 
         if has_paths {
-            for entry in item.entries() {
-                if let gpui::ClipboardEntry::ExternalPaths(paths) = entry {
-                    state
-                        .clipboard
-                        .set_paths(
-                            paths.paths(),
-                            clipboard::ClipboardKind::Clipboard,
-                            clipboard::WaitConfig::None,
-                        )
-                        .context("X11: Failed to write file paths to clipboard")
-                        .log_with_level(log::Level::Debug);
-                    break;
-                }
-            }
+            state
+                .clipboard
+                .set_files(
+                    &item,
+                    clipboard::ClipboardKind::Clipboard,
+                    clipboard::WaitConfig::None,
+                )
+                .context("X11: Failed to write file paths to clipboard")
+                .log_with_level(log::Level::Debug);
         } else {
             state
                 .clipboard

@@ -1476,6 +1476,7 @@ impl WaylandConnection {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+            let empties = item.entries().is_empty();
             state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
@@ -1483,16 +1484,23 @@ impl WaylandConnection {
                 );
                 return;
             };
+            if empties {
+                // No selection at all, not one that offers empty text.
+                data_device.set_selection(None, serial.as_raw());
+                state.clipboard.selection_requested();
+                return;
+            }
             let data_source = data_device_manager
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }
-            if state.clipboard.has_external_paths() {
-                data_source.offer(FILE_LIST_MIME_TYPE.to_string());
+            for mime_type in state.clipboard.file_mime_types() {
+                data_source.offer(mime_type.to_string());
             }
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial.as_raw());
+            state.clipboard.selection_requested();
         }
     }
 
