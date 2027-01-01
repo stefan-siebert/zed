@@ -123,12 +123,17 @@ impl<T: ReceiveData> DataOffer<T> {
 
     /// The files a file manager copied or cut.
     fn read_files(&self, connection: &Connection) -> Option<ClipboardItem> {
-        if self.has_mime_type(file_clipboard::GNOME_COPIED_FILES)
-            && let Some(item) = self
-                .read_bytes(connection, file_clipboard::GNOME_COPIED_FILES)
-                .and_then(|bytes| file_clipboard::parse_copied_files(&bytes))
-        {
-            return Some(item);
+        for format in [
+            file_clipboard::GNOME_COPIED_FILES,
+            file_clipboard::MATE_COPIED_FILES,
+        ] {
+            if self.has_mime_type(format)
+                && let Some(item) = self
+                    .read_bytes(connection, format)
+                    .and_then(|bytes| file_clipboard::parse_copied_files(&bytes))
+            {
+                return Some(item);
+            }
         }
         if !self.has_mime_type(file_clipboard::URI_LIST) {
             return None;

@@ -1,10 +1,11 @@
 //! Files on the Linux clipboard, for Wayland and X11 alike.
 //!
-//! Three formats are in use. `text/uri-list` names the files and nothing
-//! else. GNOME's (and most GTK file managers') `x-special/gnome-copied-files`
-//! starts with a line saying `cut` or `copy`. KDE puts
+//! Three ways are in use. `text/uri-list` names the files and nothing else.
+//! GNOME's (and most GTK file managers') `x-special/gnome-copied-files`
+//! starts with a line saying `cut` or `copy`; MATE's Caja has the same under
+//! a name of its own, and pastes nothing else. KDE puts
 //! `application/x-kde-cutselection` beside the plain list, `1` for a cut.
-//! Elane's own files are offered in all three, and read in the same order.
+//! Elane's own files are offered in all of them.
 
 use std::{
     os::unix::ffi::OsStrExt as _,
@@ -16,6 +17,7 @@ use url::Url;
 
 pub(crate) const URI_LIST: &str = "text/uri-list";
 pub(crate) const GNOME_COPIED_FILES: &str = "x-special/gnome-copied-files";
+pub(crate) const MATE_COPIED_FILES: &str = "x-special/mate-copied-files";
 pub(crate) const KDE_CUT_SELECTION: &str = "application/x-kde-cutselection";
 
 /// The files in `item`, and whether they were cut.
@@ -49,7 +51,8 @@ pub(crate) fn formats_of(item: &ClipboardItem) -> Vec<(&'static str, Vec<u8>)> {
     let copied_files = format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n"));
 
     let mut formats = vec![
-        (GNOME_COPIED_FILES, copied_files.into_bytes()),
+        (GNOME_COPIED_FILES, copied_files.clone().into_bytes()),
+        (MATE_COPIED_FILES, copied_files.into_bytes()),
         (URI_LIST, uri_list.into_bytes()),
     ];
     if cut {
@@ -82,7 +85,7 @@ pub(crate) fn parse_uri_list(bytes: &[u8], cut: bool) -> Option<ClipboardItem> {
     item_of(text.lines(), cut)
 }
 
-/// The item for GNOME's `x-special/gnome-copied-files`.
+/// The item for [`GNOME_COPIED_FILES`] and [`MATE_COPIED_FILES`].
 pub(crate) fn parse_copied_files(bytes: &[u8]) -> Option<ClipboardItem> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
@@ -166,8 +169,10 @@ mod tests {
         ];
         for operation in [FileOperation::Copy, FileOperation::Move] {
             let item = item(&paths, operation);
-            let gnome = bytes_as(&item, GNOME_COPIED_FILES).expect("offered");
-            assert_eq!(parse_copied_files(&gnome).as_ref(), Some(&item));
+            for format in [GNOME_COPIED_FILES, MATE_COPIED_FILES] {
+                let bytes = bytes_as(&item, format).expect("offered");
+                assert_eq!(parse_copied_files(&bytes).as_ref(), Some(&item));
+            }
             let list = bytes_as(&item, URI_LIST).expect("offered");
             let cut = bytes_as(&item, KDE_CUT_SELECTION).is_some_and(|bytes| is_kde_cut(&bytes));
             assert_eq!(parse_uri_list(&list, cut).as_ref(), Some(&item));
@@ -177,10 +182,12 @@ mod tests {
     #[test]
     fn the_formats_are_spelled_as_the_file_managers_read_them() {
         let item = item(&[Path::new("/a b"), Path::new("/c")], FileOperation::Move);
-        assert_eq!(
-            bytes_as(&item, GNOME_COPIED_FILES).as_deref(),
-            Some(&b"cut\nfile:///a%20b\nfile:///c"[..])
-        );
+        for format in ["x-special/gnome-copied-files", "x-special/mate-copied-files"] {
+            assert_eq!(
+                bytes_as(&item, format).as_deref(),
+                Some(&b"cut\nfile:///a%20b\nfile:///c"[..])
+            );
+        }
         assert_eq!(
             bytes_as(&item, URI_LIST).as_deref(),
             Some(&b"file:///a%20b\r\nfile:///c\r\n"[..])

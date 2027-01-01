@@ -34,13 +34,14 @@ use std::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection as _},
+    errors::ReplyError,
     protocol::{
         Event,
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-            PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            SelectionRequestEvent, Time, WindowClass,
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
+            EventMask, PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT,
+            SelectionNotifyEvent, SelectionRequestEvent, Time, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -81,6 +82,7 @@ x11rb::atom_manager! {
         // HTML: b"text/html",
         URI_LIST: file_clipboard::URI_LIST.as_bytes(),
         GNOME_COPIED_FILES: file_clipboard::GNOME_COPIED_FILES.as_bytes(),
+        MATE_COPIED_FILES: file_clipboard::MATE_COPIED_FILES.as_bytes(),
         KDE_CUT_SELECTION: file_clipboard::KDE_CUT_SELECTION.as_bytes(),
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
@@ -104,8 +106,10 @@ thread_local! {
 
 // Some clipboard items, like images, may take a very long time to produce a
 // `SelectionNotify`. Multiple seconds long.
+//
+// Each part of an `INCR` transfer gets as long: the owner is another program,
+// and on a busy computer it is late for any of them.
 const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
-const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(10);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ManagerHandoverState {
@@ -206,6 +210,27 @@ struct ClipboardData {
     format: Atom,
 }
 
+/// Contents too long for one request, handed out in parts (`INCR`, ICCCM
+/// 2.7.2): the next one each time the requestor has deleted the last.
+///
+/// Owned by the serving thread. It keeps its bytes when something else is
+/// copied meanwhile, as the requestor was promised these.
+struct Transfer {
+    requestor: Window,
+    property: Atom,
+    target: Atom,
+    bytes: Vec<u8>,
+    sent: usize,
+}
+
+/// How [`Inner::handle_selection_request`] left a request.
+#[derive(PartialEq, Eq)]
+enum Answered {
+    Completely,
+    /// A [`Transfer`] has begun.
+    InParts,
+}
+
 enum ReadSelNotifyResult {
     GotData(ClipboardData),
     IncrStarted,
@@ -247,6 +272,12 @@ impl Inner {
 
         let server_win = self.server.win_id;
 
+        // Locked before the others hear of the new owner: a clipboard manager, or the Xwayland of
+        // a Wayland desktop, asks at once and only once. The serving thread answers it from the
+        // data set below.
+        let selection_data = self.selection_of(selection);
+        let mut data_guard = selection_data.data.write();
+
         // ICCCM version 2, section 2.6.1.3 states that we should re-assert ownership whenever data
         // changes.
         self.server
@@ -257,8 +288,7 @@ impl Inner {
         self.server.conn.flush().map_err(into_unknown)?;
 
         // Just setting the data, and the `serve_requests` will take care of the rest.
-        let selection = self.selection_of(selection);
-        let mut data_guard = selection.data.write();
+        let selection = selection_data;
         *data_guard = Some(data);
 
         // Lock the mutex to both ensure that no wakers of `data_changed` can wake us between
@@ -307,6 +337,9 @@ impl Inner {
 
         let highest_precedence_format =
             match self.read_single(&reader, selection, self.atoms.TARGETS) {
+                // It answers nothing at all. Asking it for each format would block the caller,
+                // the UI thread, for as long again every time.
+                Err(Error::TimedOut) => return Err(Error::TimedOut),
                 Err(err) => {
                     log::trace!("Clipboard TARGETS query failed with {err:?}");
                     None
@@ -435,7 +468,7 @@ impl Inner {
                             // This means we received an indication that an the
                             // data is going to be sent INCRementally. Let's
                             // reset our timeout.
-                            timeout_end += SHORT_TIMEOUT_DUR;
+                            timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
                         }
                         ReadSelNotifyResult::EventNotRecognized => (),
                     }
@@ -465,8 +498,10 @@ impl Inner {
                 ),
             }
         }
-        log::info!("Time-out hit while reading the clipboard.");
-        Err(Error::ContentNotAvailable)
+        log::warn!(
+            "The program that has the clipboard did not answer within {LONG_TIMEOUT_DUR:?}."
+        );
+        Err(Error::TimedOut)
     }
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
@@ -665,23 +700,120 @@ impl Inner {
         incr_data.extend(reply.value);
 
         // Let's reset our timeout, since we received a valid chunk.
-        *timeout_end = Instant::now() + SHORT_TIMEOUT_DUR;
+        *timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
 
         // Not yet complete
         Ok(false)
     }
 
-    fn handle_selection_request(&self, event: SelectionRequestEvent) -> Result<()> {
+    /// The most bytes written to another program's window at once. What is longer goes in parts
+    /// of this size; a longer request than the server takes would be an error, and end the
+    /// serving thread. A quarter of what it takes, as `xclip` does.
+    fn part_length(&self) -> usize {
+        self.server.conn.maximum_request_bytes() / 4
+    }
+
+    /// Announce `bytes` to the requestor of `event` as a transfer in parts. `None` if its window
+    /// is gone.
+    fn begin_transfer(
+        &self,
+        event: &SelectionRequestEvent,
+        bytes: Vec<u8>,
+    ) -> Result<Option<Transfer>> {
+        // To hear when a part was taken, and when the window goes away. Our own window is
+        // listened to already.
+        if event.requestor != self.server.win_id {
+            let heard = self
+                .server
+                .conn
+                .change_window_attributes(
+                    event.requestor,
+                    &ChangeWindowAttributesAux::new()
+                        .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+                )
+                .map_err(into_unknown)?
+                .check();
+            match heard {
+                Ok(()) => {}
+                Err(ReplyError::X11Error(_)) => return Ok(None),
+                Err(error) => return Err(into_unknown(error)),
+            }
+        }
+        self.server
+            .conn
+            .change_property32(
+                PropMode::REPLACE,
+                event.requestor,
+                event.property,
+                self.atoms.INCR,
+                // A lower bound, so saturating is right.
+                &[u32::try_from(bytes.len()).unwrap_or(u32::MAX)],
+            )
+            .map_err(into_unknown)?;
+        Ok(Some(Transfer {
+            requestor: event.requestor,
+            property: event.property,
+            target: event.target,
+            bytes,
+            sent: 0,
+        }))
+    }
+
+    /// The requestor has taken what was there: write the next part. An empty one is the end.
+    /// Returns whether it was that.
+    fn continue_transfer(&self, transfer: &mut Transfer) -> Result<bool> {
+        let rest = &transfer.bytes[transfer.sent..];
+        let part = &rest[..rest.len().min(self.part_length())];
+        self.server
+            .conn
+            .change_property8(
+                PropMode::REPLACE,
+                transfer.requestor,
+                transfer.property,
+                transfer.target,
+                part,
+            )
+            .map_err(into_unknown)?;
+        self.server.conn.flush().map_err(into_unknown)?;
+        transfer.sent += part.len();
+        Ok(part.is_empty())
+    }
+
+    /// Stop listening to a window no transfer goes to any more.
+    fn forget_requestor(&self, requestor: Window) -> Result<()> {
+        if requestor == self.server.win_id {
+            return Ok(());
+        }
+        self.server
+            .conn
+            .change_window_attributes(
+                requestor,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+            )
+            .map_err(into_unknown)?;
+        self.server.conn.flush().map_err(into_unknown)
+    }
+
+    fn handle_selection_request(
+        &self,
+        event: SelectionRequestEvent,
+        transfers: &mut Vec<Transfer>,
+    ) -> Result<Answered> {
         let selection = match self.kind_of(event.selection) {
             Some(kind) => kind,
             None => {
                 log::warn!(
                     "Received a selection request to a selection other than the CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
                 );
-                return Ok(());
+                return Ok(Answered::Completely);
             }
         };
 
+        // A new request for the same property: whatever went there before was given up.
+        transfers.retain(|transfer| {
+            (transfer.requestor, transfer.property) != (event.requestor, event.property)
+        });
+        let mut answered = Answered::Completely;
         let success;
         // we are asked for a list of supported conversion targets
         if event.target == self.atoms.TARGETS {
@@ -722,6 +854,16 @@ impl Inner {
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
                 success = match data_list.iter().find(|d| d.format == event.target) {
+                    Some(data) if data.bytes.len() > self.part_length() => {
+                        match self.begin_transfer(&event, data.bytes.clone())? {
+                            Some(transfer) => {
+                                transfers.push(transfer);
+                                answered = Answered::InParts;
+                                true
+                            }
+                            None => false,
+                        }
+                    }
                     Some(data) => {
                         self.server
                             .conn
@@ -770,7 +912,8 @@ impl Inner {
             )
             .map_err(into_unknown)?;
 
-        self.server.conn.flush().map_err(into_unknown)
+        self.server.conn.flush().map_err(into_unknown)?;
+        Ok(answered)
     }
 
     fn ask_clipboard_manager_to_request_our_data(&self) -> Result<()> {
@@ -856,23 +999,61 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 
     let mut written = false;
     let mut notified = false;
+    let mut transfers: Vec<Transfer> = Vec::new();
+
+    // If we are in the progress of saving to the clipboard manager, make sure we save that we
+    // have finished writing.
+    let contents_written = |written: &mut bool, notified: bool| {
+        let handover_state = context.handover_state.lock();
+        if *handover_state == ManagerHandoverState::InProgress {
+            log::trace!("The contents were written to the clipboard manager.");
+            *written = true;
+            // if we have written and notified, make sure to notify that we are done
+            if notified {
+                handover_finished(&context, handover_state);
+            }
+        }
+    };
 
     loop {
         match context.server.conn.wait_for_event().map_err(into_unknown)? {
+            Event::DestroyNotify(event) if event.window != context.server.win_id => {
+                transfers.retain(|transfer| transfer.requestor != event.window);
+            }
             Event::DestroyNotify(_) => {
                 // This window is being destroyed.
                 log::trace!("Clipboard server window is being destroyed x_x");
                 return Ok(());
             }
+            Event::PropertyNotify(event) if event.state == Property::DELETE => {
+                let Some(index) = transfers.iter().position(|transfer| {
+                    (transfer.requestor, transfer.property) == (event.window, event.atom)
+                }) else {
+                    continue;
+                };
+                if context.continue_transfer(&mut transfers[index])? {
+                    transfers.swap_remove(index);
+                    if !transfers
+                        .iter()
+                        .any(|transfer| transfer.requestor == event.window)
+                    {
+                        context.forget_requestor(event.window)?;
+                    }
+                    contents_written(&mut written, notified);
+                }
+            }
             Event::SelectionClear(event) => {
-                // TODO: check if this works
                 // Someone else has new content in the clipboard, so it is
                 // notifying us that we should delete our data now.
                 log::trace!("Somebody else owns the clipboard now");
 
-                if let Some(selection) = context.kind_of(event.selection) {
-                    let selection = context.selection_of(selection);
+                if let Some(kind) = context.kind_of(event.selection) {
+                    let selection = context.selection_of(kind);
                     let mut data_guard = selection.data.write();
+                    // Copied again since: the data is newer than this event.
+                    if context.is_owner(kind)? {
+                        continue;
+                    }
                     *data_guard = None;
 
                     // It is important that this mutex is locked at the time of calling
@@ -891,24 +1072,14 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                     context.atom_name(event.target),
                 );
                 // Someone is requesting the clipboard content from us.
-                context
-                    .handle_selection_request(event)
+                let answered = context
+                    .handle_selection_request(event, &mut transfers)
                     .map_err(into_unknown)?;
 
-                // if we are in the progress of saving to the clipboard manager
-                // make sure we save that we have finished writing
-                let handover_state = context.handover_state.lock();
-                if *handover_state == ManagerHandoverState::InProgress {
-                    // Only set written, when the actual contents were written,
-                    // not just a response to what TARGETS we have.
-                    if event.target != context.atoms.TARGETS {
-                        log::trace!("The contents were written to the clipboard manager.");
-                        written = true;
-                        // if we have written and notified, make sure to notify that we are done
-                        if notified {
-                            handover_finished(&context, handover_state);
-                        }
-                    }
+                // Only when the actual contents were written, not just a
+                // response to what TARGETS we have. In parts, that is later.
+                if event.target != context.atoms.TARGETS && answered == Answered::Completely {
+                    contents_written(&mut written, notified);
                 }
             }
             Event::SelectionNotify(event) => {
@@ -1039,6 +1210,7 @@ impl Clipboard {
             .filter_map(|(name, bytes)| {
                 let format = match name {
                     file_clipboard::GNOME_COPIED_FILES => atoms.GNOME_COPIED_FILES,
+                    file_clipboard::MATE_COPIED_FILES => atoms.MATE_COPIED_FILES,
                     file_clipboard::URI_LIST => atoms.URI_LIST,
                     file_clipboard::KDE_CUT_SELECTION => atoms.KDE_CUT_SELECTION,
                     _ => return None,
@@ -1057,7 +1229,7 @@ impl Clipboard {
         selection: ClipboardKind,
     ) -> Option<ClipboardItem> {
         let atoms = &self.inner.atoms;
-        if result.format == atoms.GNOME_COPIED_FILES {
+        if [atoms.GNOME_COPIED_FILES, atoms.MATE_COPIED_FILES].contains(&result.format) {
             return file_clipboard::parse_copied_files(&result.bytes);
         }
         if result.format != atoms.URI_LIST {
@@ -1094,6 +1266,7 @@ impl Clipboard {
         // well. A list without a local file (a browser's link) is passed over.
         let file_formats = [
             self.inner.atoms.GNOME_COPIED_FILES,
+            self.inner.atoms.MATE_COPIED_FILES,
             self.inner.atoms.URI_LIST,
         ];
         let with_files: Vec<Atom> = file_formats.iter().chain(&format_atoms).copied().collect();
@@ -1282,6 +1455,9 @@ pub enum Error {
     /// an incompatible format to the requested one (eg when calling `get_image` on text)
     ContentNotAvailable,
 
+    /// The program that has the clipboard did not answer, or stopped in the middle.
+    TimedOut,
+
     /// The native clipboard is not accessible due to being held by an other party.
     ///
     /// This "other party" could be a different process or it could be within
@@ -1308,6 +1484,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
 			Error::ContentNotAvailable => f.write_str("The clipboard contents were not available in the requested format or the clipboard is empty."),
+			Error::TimedOut => f.write_str("The program that has the clipboard did not answer in time."),
 			Error::ClipboardOccupied => f.write_str("The native clipboard is not accessible due to being held by an other party."),
 			Error::ConversionFailure => f.write_str("The image or the text that was about the be transferred to/from the clipboard could not be converted to the appropriate format."),
 			Error::Unknown { description } => f.write_fmt(format_args!("Unknown error while interacting with the clipboard: {description}")),
@@ -1331,6 +1508,7 @@ impl std::fmt::Debug for Error {
 		}
         let name = kind_to_str!(
             ContentNotAvailable,
+            TimedOut,
             ClipboardOccupied,
             ConversionFailure,
             Unknown { .. }
@@ -1346,3 +1524,6 @@ impl Error {
         }
     }
 }
+
+#[cfg(test)]
+mod live_tests;
